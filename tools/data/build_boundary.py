@@ -5,7 +5,7 @@ from pathlib import Path
 
 import requests
 
-SERVERS = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter"]
+SERVERS = ["https://overpass-api.de/api/interpreter", "https://maps.mail.ru/osm/tools/overpass/api/interpreter"]
 QUERY = "[out:json][timeout:60];relation(62428);out geom;"
 HEADERS = {"User-Agent": "PublicPoint-data/1.0 (https://github.com/cmcpartland/PublicPoint)"}
 TOLERANCE = 0.0002
