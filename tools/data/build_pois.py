@@ -8,7 +8,7 @@ import re
 import sys
 import time
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
@@ -35,7 +35,7 @@ WSH_URL = (
     "https://geoportal.muenchen.de/geoserver/gsm_wfs/ows?service=WFS&version=1.0.0"
     "&request=GetFeature&typeName=gsm_wfs:awm_wertstoffhoefe&outputFormat=application/json"
 )
-OVERPASS_URLS = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter"]
+OVERPASS_URLS = ["https://overpass-api.de/api/interpreter", "https://maps.mail.ru/osm/tools/overpass/api/interpreter"]
 LIVE_OSM_ELEMENTS_URL = "https://cmcpartland.github.io/PublicPoint/osm-elements.json"
 OVERPASS_QUERY = """[out:json][timeout:120];
 area["boundary"="administrative"]["admin_level"="6"]["name"="München"]["de:amtlicher_gemeindeschluessel"="09162000"]->.a;
@@ -53,10 +53,11 @@ WSH_MATCH_METERS = 150
 ROOM_CODES = (("männlich", "M"), ("weiblich", "F"), ("unisex", "U"), ("barrierefrei", "A"))
 RETRY_STATUSES = (404, 429, 502, 503, 504)
 RETRY_SECONDS = 300
+OVERPASS_MAX_AGE_DAYS = 2
 
 
-def fetch(urls, data=None):
-    """Takes a URL or a list (attempt n uses urls[(n-1) % len(urls)]). Retries 404 (GeoServer briefly 404s valid layers while reloading), rate limits, 5xx, connection errors and timeouts for up to RETRY_SECONDS."""
+def fetch(urls, data=None, check=None):
+    """Takes a URL or a list (attempt n uses urls[(n-1) % len(urls)]) and returns the parsed JSON. Retries 404 (GeoServer briefly 404s valid layers while reloading), rate limits, 5xx, connection errors, timeouts, a 200 whose body isn't JSON, and a reply `check(json)` rejects (it returns a problem string, or None to accept) for up to RETRY_SECONDS; then raises."""
     urls = [urls] if isinstance(urls, str) else urls
     start = time.monotonic()
     for attempt in itertools.count(1):
@@ -72,21 +73,45 @@ def fetch(urls, data=None):
             problem = type(e).__name__
         else:
             if resp.ok:
-                return resp.json()
-            if resp.status_code not in RETRY_STATUSES or time.monotonic() - start + wait > RETRY_SECONDS:
-                resp.raise_for_status()
-            problem = resp.status_code
+                try:
+                    body = resp.json()
+                    problem = check(body) if check else None
+                except ValueError:
+                    body, problem = None, "invalid JSON"
+                if problem is None:
+                    return body
+                if time.monotonic() - start + wait > RETRY_SECONDS:
+                    raise requests.RequestException(f"{problem} from {url.split('?')[0]}")
+            else:
+                if resp.status_code not in RETRY_STATUSES or time.monotonic() - start + wait > RETRY_SECONDS:
+                    resp.raise_for_status()
+                problem = resp.status_code
         print(f"{problem} from {url.split('?')[0]}, retry {attempt} in {wait} s")
         time.sleep(wait)
 
 
+def overpass_problem(resp):
+    """Why an Overpass answer is unusable (no elements, a `remark` runtime error, a database older than OVERPASS_MAX_AGE_DAYS), else None."""
+    if not isinstance(resp, dict):
+        return "unexpected answer"
+    if resp.get("remark") or not resp.get("elements"):
+        return resp.get("remark") or "no elements"
+    stamp = (resp.get("osm3s") or {}).get("timestamp_osm_base")
+    try:
+        base = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        if base.tzinfo is None:
+            base = base.replace(tzinfo=timezone.utc)
+        stale = datetime.now(timezone.utc) - base > timedelta(days=OVERPASS_MAX_AGE_DAYS)
+    except (AttributeError, ValueError):
+        return f"missing or invalid timestamp ({stamp})"
+    return f"stale data from {stamp}" if stale else None
+
+
 def overpass_elements(out):
-    """Fetches the OSM elements and writes them next to `out`; if Overpass stays down or answers with no elements or a `remark` (its runtime error), reuses the last published ones."""
+    """Fetches the OSM elements and writes them next to `out`; if Overpass stays down or answers with unusable data (no elements, a `remark`, an old database), reuses the last published ones."""
     path = out.with_name("osm-elements.json")
     try:
-        resp = fetch(OVERPASS_URLS, {"data": OVERPASS_QUERY})
-        if not resp.get("elements") or resp.get("remark"):
-            raise requests.RequestException(resp.get("remark") or "no elements")
+        resp = fetch(OVERPASS_URLS, {"data": OVERPASS_QUERY}, overpass_problem)
         saved = {"timestamp": resp.get("osm3s", {}).get("timestamp_osm_base"), "elements": resp["elements"]}
     except requests.RequestException as e:
         url = os.environ.get("LIVE_OSM_ELEMENTS_URL", LIVE_OSM_ELEMENTS_URL)
